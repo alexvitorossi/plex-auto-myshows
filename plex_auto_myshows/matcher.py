@@ -4,7 +4,7 @@ from dataclasses import dataclass
 from plexapi.video import Episode
 
 from .cache import Cache
-from .myshows import MyShowsClient
+from .myshows import MyShowsClient, MyShowsError, MyShowsTransientError
 
 
 log = logging.getLogger(__name__)
@@ -62,7 +62,15 @@ class Matcher:
 
         if myshows_show_id is None:
             ids = extract_external_ids(episode)
-            myshows_show_id = self.client.find_show_by_title(show.title, tvdb=ids.tvdb, imdb=ids.imdb)
+            try:
+                myshows_show_id = self.client.find_show_by_title(
+                    show.title, tvdb=ids.tvdb, imdb=ids.imdb, year=getattr(show, "year", None)
+                )
+            except MyShowsTransientError:
+                raise
+            except MyShowsError as e:
+                log.warning("MyShows lookup failed for show %s: %s", show.title, e)
+                return None
             if myshows_show_id is None:
                 log.warning("No MyShows match for show %s (%s); caching as miss", show.title, ids)
                 self.cache.set_show_mapping(show.guid, 0, show.title)

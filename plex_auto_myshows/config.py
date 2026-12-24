@@ -15,6 +15,11 @@ def _int(v: str | None, default: int) -> int:
         return default
 
 
+def _log_level(v: str | None) -> str:
+    level = (v or "").strip().upper()
+    return level if level in ("DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL") else "INFO"
+
+
 def _threshold(v: str | None, default: float) -> float:
     if not v:
         return default
@@ -67,7 +72,7 @@ class Config:
             myshows_client_secret=os.environ.get("MYSHOWS_CLIENT_SECRET", "").strip() or "apidoc",
             myshows_login=os.environ.get("MYSHOWS_LOGIN", "").strip(),
             myshows_password=os.environ.get("MYSHOWS_PASSWORD", "").strip(),
-            log_level=os.environ.get("LOG_LEVEL", "INFO").strip().upper(),
+            log_level=_log_level(os.environ.get("LOG_LEVEL")),
             data_dir=os.environ.get("DATA_DIR", "/data").strip(),
             dry_run=dry_run,
             timezone=os.environ.get("TZ", "").strip() or "Europe/Belgrade",

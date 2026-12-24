@@ -30,6 +30,10 @@ class MyShowsError(RuntimeError):
     pass
 
 
+class MyShowsNotFoundError(MyShowsError):
+    pass
+
+
 class MyShowsTransientError(MyShowsError):
     """A retryable failure (network, timeout, 5xx, rate-limit, rejected token).
 
@@ -219,12 +223,16 @@ class MyShowsClient:
             raise MyShowsError(f"RPC {method} HTTP {r.status_code}: {r.text[:200]}")
         data = r.json()
         if "error" in data:
-            raise MyShowsError(f"RPC {method} error: {data['error']}")
+            error = data["error"]
+            not_found = isinstance(error, dict) and error.get("code") == 404
+            kind = MyShowsNotFoundError if not_found else MyShowsError
+            raise kind(f"RPC {method} error: {error}")
         return data.get("result")
 
     def find_show_by_external_id(
         self, *, tvdb: int | None = None, imdb: str | None = None
     ) -> int | None:
+        error: MyShowsError | None = None
         attempts: list[tuple[str, str]] = []
         if imdb:
             imdb_id = imdb[2:] if imdb.startswith("tt") else imdb
@@ -237,34 +245,50 @@ class MyShowsClient:
                 result = self._rpc("shows.GetByExternalId", {"id": value, "source": source})
             except MyShowsTransientError:
                 raise
+            except MyShowsNotFoundError:
+                continue
             except MyShowsError as e:
                 log.debug("GetByExternalId(%s=%s) failed: %s", source, value, e)
+                error = e
                 continue
             if result and isinstance(result, dict) and result.get("id"):
                 return int(result["id"])
+        if error:
+            raise error
         return None
 
     def find_show_by_title(
-        self, title: str, *, tvdb: int | None = None, imdb: str | None = None
+        self,
+        title: str,
+        *,
+        tvdb: int | None = None,
+        imdb: str | None = None,
+        year: int | None = None,
     ) -> int | None:
-        found = self.find_show_by_external_id(tvdb=tvdb, imdb=imdb)
-        if found is not None:
-            return found
+        error: MyShowsError | None = None
         try:
-            result = self._rpc("shows.Search", {"query": title})
+            found = self.find_show_by_external_id(tvdb=tvdb, imdb=imdb)
+            if found is not None:
+                return found
         except MyShowsTransientError:
             raise
         except MyShowsError as e:
-            log.debug("shows.Search failed: %s", e)
-            return None
-        if not result:
-            return None
-        title_l = title.lower().strip()
-        for it in result:
-            if str(it.get("title", "")).lower().strip() == title_l:
-                return int(it["id"])
-            if str(it.get("titleOriginal", "")).lower().strip() == title_l:
-                return int(it["id"])
+            error = e
+
+        result = self._rpc("shows.Search", {"query": title})
+        title_l = title.casefold().strip()
+        matches: list[tuple[int, int]] = []
+        for it in result or []:
+            names = (it.get("title"), it.get("titleOriginal"))
+            if title_l not in (str(n or "").casefold().strip() for n in names):
+                continue
+            distance = abs(int(it["year"]) - year) if year and it.get("year") else 0
+            if distance <= 1:
+                matches.append((distance, int(it["id"])))
+        if matches:
+            return min(matches, key=lambda m: m[0])[1]
+        if error:
+            raise error
         return None
 
     def find_episode(self, show_id: int, season: int, number: int) -> Episode | None:
@@ -275,7 +299,7 @@ class MyShowsClient:
         except MyShowsError as e:
             log.warning("GetById(%s) failed: %s", show_id, e)
             return None
-        for ep in result.get("episodes", []) or []:
+        for ep in (result or {}).get("episodes", []) or []:
             if int(ep.get("seasonNumber", -1)) == season and int(ep.get("episodeNumber", -1)) == number:
                 return Episode(id=int(ep["id"]), season=season, number=number)
         return None

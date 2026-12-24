@@ -9,13 +9,13 @@ from plexapi.video import Episode
 log = logging.getLogger(__name__)
 
 WATCHED_THRESHOLD = 0.90
-USER_CACHE_MAX = 100
+SESSION_CACHE_MAX = 100
 
 
 class PlayingHandler:
     def __init__(
         self,
-        on_watched: Callable[[Episode, str | None], bool],
+        on_watched: Callable[[Episode, str | None], object],
         username_filter: str | None = None,
         server: PlexServer | None = None,
         watched_threshold: float = WATCHED_THRESHOLD,
@@ -24,7 +24,8 @@ class PlayingHandler:
         self.on_watched = on_watched
         self.username_filter = username_filter
         self.watched_threshold = watched_threshold
-        self._users: "OrderedDict[str, str]" = OrderedDict()
+        self._users: "OrderedDict[tuple, str]" = OrderedDict()
+        self._offsets: "OrderedDict[tuple, int]" = OrderedDict()
 
     def set_server(self, server: PlexServer) -> None:
         self.server = server
@@ -38,52 +39,57 @@ class PlayingHandler:
             except Exception:
                 log.exception("Failed to handle playing note: %s", note)
 
-    def _remember_user(self, machine_id: str, username: str) -> None:
-        self._users[machine_id] = username
-        self._users.move_to_end(machine_id)
-        while len(self._users) > USER_CACHE_MAX:
-            self._users.popitem(last=False)
+    @staticmethod
+    def _remember(cache: OrderedDict, key: tuple, value) -> None:
+        cache[key] = value
+        cache.move_to_end(key)
+        while len(cache) > SESSION_CACHE_MAX:
+            cache.popitem(last=False)
 
-    def _resolve_username(self, machine_id: str | None) -> str | None:
+    def _resolve_username(self, key: tuple) -> str | None:
+        if key in self._users:
+            return self._users[key]
+        machine_id = key[0]
         if not machine_id or self.server is None:
-            return self._users.get(machine_id) if machine_id else None
+            return None
         try:
             for s in self.server.sessions():
                 for p in getattr(s, "players", []) or []:
                     if getattr(p, "machineIdentifier", None) == machine_id:
                         users = getattr(s, "usernames", None) or []
                         if users:
-                            self._remember_user(machine_id, users[0])
+                            self._remember(self._users, key, users[0])
                             return users[0]
         except Exception:
             log.exception("Failed to resolve username for machine_id=%s", machine_id)
-        return self._users.get(machine_id)
+        return None
 
     def _on_note(self, note: dict) -> None:
         state = note.get("state")
         rating_key = note.get("ratingKey")
-        machine_id = note.get("clientIdentifier")
-        view_offset = note.get("viewOffset", 0)
+        view_offset = note.get("viewOffset") or 0
         if not rating_key:
             return
+        key = (note.get("clientIdentifier"), str(note.get("sessionKey")), str(rating_key))
 
         # Resolve username while the session is active; it can disappear by stopped.
-        if state == "playing" and machine_id:
-            self._resolve_username(machine_id)
+        if state in ("playing", "buffering"):
+            self._resolve_username(key)
+            if view_offset:
+                self._remember(self._offsets, key, view_offset)
             return
 
         if state not in ("stopped", "paused"):
             return
 
-        username = self._resolve_username(machine_id)
+        view_offset = view_offset or self._offsets.get(key, 0)
+        username = self._resolve_username(key)
 
         if self.username_filter:
-            if username != self.username_filter:
+            if (username or "").casefold() != self.username_filter.casefold():
                 log.debug(
                     "Skipping ratingKey=%s for username=%s; filter=%s",
-                    rating_key,
-                    username or "?",
-                    self.username_filter,
+                    rating_key, username or "?", self.username_filter,
                 )
                 return
 
@@ -98,24 +104,12 @@ class PlayingHandler:
 
         duration = getattr(item, "duration", 0) or 0
         progress = (view_offset / duration) if duration else 0.0
-        view_count = getattr(item, "viewCount", 0) or 0
-        if not (view_count > 0 or progress >= self.watched_threshold):
+        if progress < self.watched_threshold:
             return
 
         log.info(
-            "Watched by %s: %s S%02dE%02d (%s) progress=%.0f%% viewCount=%d",
-            username or "?",
-            item.grandparentTitle,
-            item.seasonNumber or 0,
-            item.index or 0,
-            item.title,
-            progress * 100,
-            view_count,
+            "Watched by %s: %s S%02dE%02d (%s) progress=%.0f%%",
+            username or "?", item.grandparentTitle, item.seasonNumber or 0,
+            item.index or 0, item.title, progress * 100,
         )
-        if not self.on_watched(item, username):
-            log.warning(
-                "MyShows mark failed, leaving for catch-up: %s S%02dE%02d",
-                item.grandparentTitle,
-                item.seasonNumber or 0,
-                item.index or 0,
-            )
+        self.on_watched(item, username)

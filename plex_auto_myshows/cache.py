@@ -21,6 +21,12 @@ CREATE TABLE IF NOT EXISTS meta (
     key   TEXT PRIMARY KEY,
     value TEXT
 );
+
+CREATE TABLE IF NOT EXISTS pending (
+    plex_rating_key TEXT PRIMARY KEY,
+    username  TEXT,
+    added_at  TEXT DEFAULT CURRENT_TIMESTAMP
+);
 """
 
 
@@ -69,7 +75,44 @@ class Cache:
                 "INSERT OR REPLACE INTO watched (plex_rating_key, myshows_episode_id) VALUES (?, ?)",
                 (plex_rating_key, myshows_episode_id),
             )
+            self.conn.execute("DELETE FROM pending WHERE plex_rating_key = ?", (plex_rating_key,))
             self.conn.commit()
+
+    def add_pending(self, plex_rating_key: str, username: str | None) -> None:
+        with self._lock:
+            self.conn.execute(
+                "INSERT OR IGNORE INTO pending (plex_rating_key, username) VALUES (?, ?)",
+                (plex_rating_key, username),
+            )
+            self.conn.commit()
+
+    def is_pending(self, plex_rating_key: str) -> bool:
+        with self._lock:
+            row = self.conn.execute(
+                "SELECT 1 FROM pending WHERE plex_rating_key = ?", (plex_rating_key,)
+            ).fetchone()
+        return row is not None
+
+    def list_pending(self) -> list[tuple[str, str | None]]:
+        with self._lock:
+            return self.conn.execute(
+                "SELECT plex_rating_key, username FROM pending ORDER BY added_at"
+            ).fetchall()
+
+    def delete_pending(self, plex_rating_key: str) -> None:
+        with self._lock:
+            self.conn.execute("DELETE FROM pending WHERE plex_rating_key = ?", (plex_rating_key,))
+            self.conn.commit()
+
+    def expire_pending(self, max_age_days: int) -> list[str]:
+        cutoff = f"-{int(max_age_days)} days"
+        with self._lock:
+            rows = self.conn.execute(
+                "SELECT plex_rating_key FROM pending WHERE added_at < datetime('now', ?)", (cutoff,)
+            ).fetchall()
+            self.conn.execute("DELETE FROM pending WHERE added_at < datetime('now', ?)", (cutoff,))
+            self.conn.commit()
+        return [r[0] for r in rows]
 
     def get_meta(self, key: str) -> str | None:
         with self._lock:
