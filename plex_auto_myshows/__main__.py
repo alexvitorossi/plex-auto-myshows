@@ -28,7 +28,10 @@ def main() -> int:
         format="%(asctime)s %(levelname)s %(name)s: %(message)s",
     )
     log = logging.getLogger("plex-auto-myshows")
-    log.info("Starting plex-auto-myshows v%s (dry_run=%s)", __version__, cfg.dry_run)
+    log.info(
+        "Starting plex-auto-myshows v%s (dry_run=%s, movies=%s)",
+        __version__, cfg.dry_run, cfg.mark_movies,
+    )
 
     try:
         cache = Cache(cfg.data_dir)
@@ -46,12 +49,16 @@ def main() -> int:
         cfg.myshows_password,
         session_path=f"{cfg.data_dir}/myshows_token.json",
     )
-    marker = Marker(Matcher(myshows, cache), myshows, cache, dry_run=cfg.dry_run)
+    marker = Marker(
+        Matcher(myshows, cache), myshows, cache,
+        dry_run=cfg.dry_run, mark_movies=cfg.mark_movies,
+    )
 
     playing_handler = PlayingHandler(
         on_watched=marker.submit,
         username_filter=cfg.plex_username,
         watched_threshold=cfg.watched_threshold,
+        mark_movies=cfg.mark_movies,
     )
     listener = PlexListener(
         baseurl=cfg.plex_url,
@@ -73,6 +80,7 @@ def main() -> int:
         tz=cfg.timezone,
         dry_run=cfg.dry_run,
         watched_threshold=cfg.watched_threshold,
+        mark_movies=cfg.mark_movies,
     )
     schedule_periodic(
         "catchup", cfg.catchup_interval_hours * 3600, catchup.run, run_now=cfg.catchup_on_start

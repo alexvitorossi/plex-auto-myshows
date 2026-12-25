@@ -3,7 +3,9 @@ from collections import OrderedDict
 from typing import Callable
 
 from plexapi.server import PlexServer
-from plexapi.video import Episode
+from plexapi.video import Episode, Movie
+
+from ..marker import label
 
 
 log = logging.getLogger(__name__)
@@ -15,15 +17,17 @@ SESSION_CACHE_MAX = 100
 class PlayingHandler:
     def __init__(
         self,
-        on_watched: Callable[[Episode, str | None], object],
+        on_watched: Callable[[Episode | Movie, str | None], object],
         username_filter: str | None = None,
         server: PlexServer | None = None,
         watched_threshold: float = WATCHED_THRESHOLD,
+        mark_movies: bool = True,
     ):
         self.server = server
         self.on_watched = on_watched
         self.username_filter = username_filter
         self.watched_threshold = watched_threshold
+        self.video_types = (Episode, Movie) if mark_movies else (Episode,)
         self._users: "OrderedDict[tuple, str]" = OrderedDict()
         self._offsets: "OrderedDict[tuple, int]" = OrderedDict()
 
@@ -99,7 +103,7 @@ class PlayingHandler:
             log.exception("Failed to fetch item ratingKey=%s", rating_key)
             return
 
-        if not isinstance(item, Episode):
+        if not isinstance(item, self.video_types):
             return
 
         duration = getattr(item, "duration", 0) or 0
@@ -107,9 +111,6 @@ class PlayingHandler:
         if progress < self.watched_threshold:
             return
 
-        log.info(
-            "Watched by %s: %s S%02dE%02d (%s) progress=%.0f%%",
-            username or "?", item.grandparentTitle, item.seasonNumber or 0,
-            item.index or 0, item.title, progress * 100,
-        )
+        title = label(item) if isinstance(item, Movie) else f"{label(item)} ({item.title})"
+        log.info("Watched by %s: %s progress=%.0f%%", username or "?", title, progress * 100)
         self.on_watched(item, username)

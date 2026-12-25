@@ -5,7 +5,7 @@ from types import SimpleNamespace
 from unittest import mock
 
 from plexapi.exceptions import NotFound
-from plexapi.video import Episode
+from plexapi.video import Episode, Movie
 
 from plex_auto_myshows import catchup as catchup_module
 from plex_auto_myshows.alerts.playing import PlayingHandler
@@ -25,10 +25,19 @@ def episode(rating_key=1, view_count=0, view_offset=0):
     return item
 
 
+def movie(rating_key=1, view_count=0, view_offset=0, imdb="tt1160419", year=2021):
+    item = mock.MagicMock(spec=Movie)
+    item.ratingKey, item.guid = rating_key, "plex://movie/dune"
+    item.title, item.originalTitle, item.year = "Дюна", "Dune", year
+    item.guids = [SimpleNamespace(id=f"imdb://{imdb}")] if imdb else []
+    item.duration, item.viewCount, item.viewOffset = 1000, view_count, view_offset
+    return item
+
+
 class FakeServer:
-    def __init__(self, items=(), history=(), users=None):
+    def __init__(self, items=(), history=(), users=None, kind="episode"):
         self.items = {i.ratingKey: i for i in items}
-        self.entries = [SimpleNamespace(type="episode", accountID=a, ratingKey=k) for k, a in history]
+        self.entries = [SimpleNamespace(type=kind, accountID=a, ratingKey=k) for k, a in history]
         self.users = users or {}
 
     def history(self, **kwargs):
@@ -233,6 +242,98 @@ class LookupTest(Base):
         with self.assertLogs(level="WARNING"):
             self.assertIsNone(Matcher(client, self.cache).resolve_episode_id(item))
         self.assertIsNone(self.cache.get_show_mapping("g"))
+
+
+def reply(result=None, error=None):
+    body = {"error": error} if error else {"result": result}
+    return SimpleNamespace(status_code=200, json=lambda: body)
+
+
+class MovieTest(Base):
+    CATALOG = [
+        {"movie": {"id": 4416, "title": "Дюна", "titleOriginal": "Dune", "year": 1984}},
+        {"movie": {"id": 116, "title": "Дюна", "titleOriginal": "Dune", "year": 2021}},
+        {"movie": {"id": 7, "title": "Dune World", "titleOriginal": "Dune World", "year": 2021}},
+    ]
+    IMDB = {4416: "tt0087182", 116: "tt1160419", 7: "tt0000007"}
+
+    def client(self, write=None):
+        client = MyShowsClient("i", "s", "l", "p")
+        client._access_token, client._expires_at = "t", time.time() + 60
+        self.calls = []
+
+        def post(url, json, headers, **kwargs):
+            self.calls.append((url, json["method"], headers, json["params"]))
+            if json["method"] == "movies.GetCatalog":
+                return reply(self.CATALOG)
+            if json["method"] == "movies.GetById":
+                return reply({"imdbId": self.IMDB[json["params"]["movieId"]]})
+            return write.pop(0) if write else reply(True)
+
+        client.s.post = post
+        return client
+
+    def marker(self, client=None, **kwargs):
+        client = client or self.client()
+        return Marker(Matcher(client, self.cache), client, self.cache, **kwargs)
+
+    def test_movie_is_marked_through_v3(self):
+        self.assertTrue(self.marker().mark(movie()))
+        url, method, headers, params = self.calls[-1]
+        self.assertEqual((url, method), ("https://myshows.me/v3/rpc/", "manage.SetMovieStatus"))
+        self.assertEqual(headers, {"Authorization2": "Bearer t"})
+        self.assertEqual(params, {"movieId": 116, "status": "finished"})
+        self.assertTrue(self.cache.is_watched("1"))
+        self.assertTrue(all(c[2] == {} for c in self.calls[:-1]))
+
+    def test_match_is_decided_by_imdb_id(self):
+        client = self.client()
+        self.assertEqual(client.find_movie(["Dune"], imdb="tt0000007", year=2021), 7)
+        self.assertIsNone(client.find_movie(["Dune"], imdb="tt9999999", year=2021))
+
+    def test_without_imdb_id_title_and_year_must_agree(self):
+        client = self.client()
+        self.assertEqual(client.find_movie(["Dune"], year=2021), 116)
+        self.assertIsNone(client.find_movie(["Dune"], year=2005))
+        self.assertIsNone(client.find_movie(["Dune"]))
+
+    def test_dry_run_marks_no_movie(self):
+        self.marker(dry_run=True).mark(movie())
+        self.assertNotIn("manage.SetMovieStatus", [c[1] for c in self.calls])
+
+    def test_disabled_movies_are_dropped(self):
+        self.cache.add_pending("1", None)
+        self.assertTrue(self.marker(mark_movies=False).mark(movie()))
+        self.assertEqual(self.calls, [])
+        self.assertFalse(self.cache.is_pending("1"))
+
+    def test_rejected_token_in_reply_body_is_refreshed(self):
+        client = self.client(write=[reply(error={"code": 401, "message": "Invalid token"}), reply(True)])
+        client.authenticate = lambda: setattr(client, "_access_token", "new") or setattr(client, "_expires_at", time.time() + 60)
+        client.watch_movie(116)
+        self.assertEqual(self.calls[-1][2], {"Authorization2": "Bearer new"})
+
+    def test_refused_write_keeps_movie_pending(self):
+        client = self.client(write=[reply(False)])
+        with self.assertLogs(level="ERROR"):
+            self.assertFalse(self.marker(client).mark(movie()))
+        self.assertTrue(self.cache.is_pending("1"))
+
+    def test_catchup_takes_movies_only_when_enabled(self):
+        for enabled, expected in ((False, 0), (True, 1)):
+            server = FakeServer([movie(view_count=1)], history=[(1, 1)], kind="movie")
+            marked = []
+            with mock.patch.object(catchup_module, "PlexServer", return_value=server):
+                CatchUp("u", "t", self.cache, lambda i, u: marked.append(i) or True, 24, mark_movies=enabled).run()
+            self.assertEqual(len(marked), expected)
+
+    def test_playing_movie_only_when_enabled(self):
+        for enabled, expected in ((False, 0), (True, 1)):
+            marked = []
+            handler = PlayingHandler(lambda i, u: marked.append(u), server=FakeServer([movie()]), mark_movies=enabled)
+            handler.handle({"type": "playing", "PlaySessionStateNotification": [{
+                "state": "stopped", "ratingKey": "1", "clientIdentifier": "m", "sessionKey": "5", "viewOffset": 990}]})
+            self.assertEqual(len(marked), expected)
 
 
 if __name__ == "__main__":

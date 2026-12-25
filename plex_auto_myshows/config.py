@@ -48,6 +48,7 @@ class Config:
     dry_run: bool
     timezone: str
     watched_threshold: float
+    mark_movies: bool
 
     catchup_on_start: bool
     catchup_interval_hours: int
@@ -77,6 +78,7 @@ class Config:
             dry_run=dry_run,
             timezone=os.environ.get("TZ", "").strip() or "Europe/Belgrade",
             watched_threshold=_threshold(os.environ.get("WATCHED_THRESHOLD_PERCENT"), default=0.90),
+            mark_movies=_bool(os.environ.get("MARK_MOVIES"), default=True),
             catchup_on_start=_bool(os.environ.get("CATCHUP_ON_START"), default=True),
             catchup_interval_hours=max(1, _int(os.environ.get("CATCHUP_INTERVAL_HOURS"), 24)),
             catchup_lookback_hours=_int(os.environ.get("CATCHUP_LOOKBACK_HOURS"), 24),

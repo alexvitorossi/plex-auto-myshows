@@ -1,7 +1,7 @@
 import logging
 from dataclasses import dataclass
 
-from plexapi.video import Episode
+from plexapi.video import Episode, Movie
 
 from .cache import Cache
 from .myshows import MyShowsClient, MyShowsError, MyShowsTransientError
@@ -21,10 +21,9 @@ class ExternalIds:
     tmdb: int | None = None
 
 
-def extract_external_ids(episode: Episode) -> ExternalIds:
-    show = episode.show()
+def extract_external_ids(item) -> ExternalIds:
     ids = ExternalIds()
-    for g in getattr(show, "guids", []) or []:
+    for g in getattr(item, "guids", []) or []:
         guid = g.id if hasattr(g, "id") else str(g)
         if guid.startswith("tvdb://"):
             try:
@@ -61,7 +60,7 @@ class Matcher:
                 myshows_show_id = cached_id
 
         if myshows_show_id is None:
-            ids = extract_external_ids(episode)
+            ids = extract_external_ids(show)
             try:
                 myshows_show_id = self.client.find_show_by_title(
                     show.title, tvdb=ids.tvdb, imdb=ids.imdb, year=getattr(show, "year", None)
@@ -79,3 +78,27 @@ class Matcher:
 
         ep = self.client.find_episode(myshows_show_id, episode.seasonNumber or 0, episode.index or 0)
         return ep.id if ep else None
+
+    def resolve_movie_id(self, movie: Movie) -> int | None:
+        cached = self.cache.get_show_mapping(movie.guid)
+        if cached is not None:
+            cached_id, age = cached
+            if cached_id:
+                return cached_id
+            if age < MISS_TTL_SECONDS:
+                return None
+
+        ids = extract_external_ids(movie)
+        try:
+            movie_id = self.client.find_movie(
+                [movie.originalTitle, movie.title], imdb=ids.imdb, year=movie.year
+            )
+        except MyShowsTransientError:
+            raise
+        except MyShowsError as e:
+            log.warning("MyShows lookup failed for movie %s: %s", movie.title, e)
+            return None
+        if movie_id is None:
+            log.warning("No MyShows match for movie %s (%s); caching as miss", movie.title, ids)
+        self.cache.set_show_mapping(movie.guid, movie_id or 0, movie.title)
+        return movie_id

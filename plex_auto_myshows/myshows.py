@@ -16,6 +16,8 @@ log = logging.getLogger(__name__)
 
 TOKEN_URL = "https://myshows.me/oauth/token"
 RPC_URL = "https://api.myshows.me/v2/rpc/"
+RPC_V3_URL = "https://myshows.me/v3/rpc/"
+MOVIE_CANDIDATES = 5
 AUTH_BACKOFF_SECONDS = 60
 
 
@@ -183,15 +185,26 @@ class MyShowsClient:
         log.info("MyShows: refreshed access token")
         return True
 
-    def _rpc(self, method: str, params: dict | None = None, retry_on_401: bool = True) -> dict:
-        with self._lock:
-            try:
-                self._ensure_token()
-            except MyShowsTransientError:
-                raise
-            except MyShowsError as e:
-                raise MyShowsTransientError(f"RPC {method} auth failed: {e}") from e
-            token = self._access_token
+    def _rpc(
+        self,
+        method: str,
+        params: dict | None = None,
+        retry_on_401: bool = True,
+        v3: bool = False,
+        public: bool = False,
+    ) -> dict:
+        token = None
+        headers = {}
+        if not public:
+            with self._lock:
+                try:
+                    self._ensure_token()
+                except MyShowsTransientError:
+                    raise
+                except MyShowsError as e:
+                    raise MyShowsTransientError(f"RPC {method} auth failed: {e}") from e
+                token = self._access_token
+            headers["Authorization2" if v3 else "Authorization"] = f"Bearer {token}"
         payload = {
             "jsonrpc": "2.0",
             "method": method,
@@ -201,31 +214,31 @@ class MyShowsClient:
         try:
             with self._request_lock:
                 r = self.s.post(
-                    RPC_URL,
+                    RPC_V3_URL if v3 else RPC_URL,
                     json=payload,
-                    headers={"Authorization": f"Bearer {token}"},
+                    headers=headers,
                     timeout=20,
                 )
         except requests.RequestException as e:
             raise MyShowsTransientError(f"RPC {method} request failed: {e}") from e
-        if r.status_code == 401 and retry_on_401:
+        if r.status_code == 429 or r.status_code >= 500:
+            raise MyShowsTransientError(f"RPC {method} HTTP {r.status_code}: {r.text[:200]}")
+        if r.status_code not in (200, 401):
+            raise MyShowsError(f"RPC {method} HTTP {r.status_code}: {r.text[:200]}")
+        data = r.json() if r.status_code == 200 else {}
+        error = data.get("error")
+        code = error.get("code") if isinstance(error, dict) else None
+        if r.status_code == 401 or code == 401:
+            if public or not retry_on_401:
+                raise MyShowsTransientError(f"RPC {method} still unauthorized after token refresh")
             with self._lock:
                 # Only invalidate if no other thread already refreshed it.
                 if self._access_token == token:
                     self._access_token = None
                     self._expires_at = 0
-            return self._rpc(method, params, retry_on_401=False)
-        if r.status_code == 401:
-            raise MyShowsTransientError(f"RPC {method} still unauthorized after token refresh")
-        if r.status_code == 429 or r.status_code >= 500:
-            raise MyShowsTransientError(f"RPC {method} HTTP {r.status_code}: {r.text[:200]}")
-        if r.status_code != 200:
-            raise MyShowsError(f"RPC {method} HTTP {r.status_code}: {r.text[:200]}")
-        data = r.json()
+            return self._rpc(method, params, retry_on_401=False, v3=v3)
         if "error" in data:
-            error = data["error"]
-            not_found = isinstance(error, dict) and error.get("code") == 404
-            kind = MyShowsNotFoundError if not_found else MyShowsError
+            kind = MyShowsNotFoundError if code == 404 else MyShowsError
             raise kind(f"RPC {method} error: {error}")
         return data.get("result")
 
@@ -306,3 +319,51 @@ class MyShowsClient:
 
     def check_episode(self, episode_id: int) -> None:
         self._rpc("manage.CheckEpisode", {"id": episode_id})
+
+
+    def find_movie(
+        self, titles: list[str | None], *, imdb: str | None = None, year: int | None = None
+    ) -> int | None:
+        queries = list(dict.fromkeys(t.strip() for t in titles if t and t.strip()))
+        if not imdb and not year:
+            return None
+        names = {q.casefold() for q in queries}
+        candidates: dict[int, tuple[bool, int]] = {}
+        for query in queries:
+            result = self._rpc(
+                "movies.GetCatalog",
+                {"search": {"query": query}, "page": 0, "pageSize": 20},
+                v3=True,
+                public=True,
+            )
+            for row in result or []:
+                movie = row.get("movie") or {}
+                distance = abs(int(movie["year"]) - year) if year and movie.get("year") else 0
+                if distance > 1:
+                    continue
+                differs = not any(
+                    str(movie.get(key) or "").casefold().strip() in names
+                    for key in ("title", "titleOriginal")
+                )
+                candidates.setdefault(int(movie["id"]), (differs, distance))
+        ranked = sorted(candidates, key=candidates.get)
+
+        if not imdb:
+            exact = [i for i in ranked if not candidates[i][0]]
+            if not exact or (len(exact) > 1 and candidates[exact[0]] == candidates[exact[1]]):
+                return None
+            return exact[0]
+
+        without_imdb: list[int] = []
+        for movie_id in ranked[:MOVIE_CANDIDATES]:
+            movie = self._rpc("movies.GetById", {"movieId": movie_id}, v3=True, public=True) or {}
+            if movie.get("imdbId") == imdb:
+                return movie_id
+            if not movie.get("imdbId") and candidates[movie_id] == (False, 0):
+                without_imdb.append(movie_id)
+        return without_imdb[0] if len(without_imdb) == 1 else None
+
+    def watch_movie(self, movie_id: int) -> None:
+        params = {"movieId": movie_id, "status": "finished"}
+        if not self._rpc("manage.SetMovieStatus", params, v3=True):
+            raise MyShowsError(f"MyShows did not mark movie {movie_id}")

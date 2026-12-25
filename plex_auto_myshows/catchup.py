@@ -6,9 +6,10 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from plexapi.exceptions import NotFound
 from plexapi.server import PlexServer
-from plexapi.video import Episode
+from plexapi.video import Episode, Movie
 
 from .cache import Cache
+from .marker import label
 
 
 log = logging.getLogger(__name__)
@@ -25,12 +26,13 @@ class CatchUp:
         baseurl: str,
         token: str,
         cache: Cache,
-        on_watched: Callable[[Episode, str | None], bool],
+        on_watched: Callable[[Episode | Movie, str | None], bool],
         lookback_hours: int,
         username_filter: str | None = None,
         tz: str = "Europe/Belgrade",
         dry_run: bool = False,
         watched_threshold: float = 0.90,
+        mark_movies: bool = True,
     ):
         self.baseurl = baseurl
         self.token = token
@@ -40,6 +42,8 @@ class CatchUp:
         self.username_filter = username_filter
         self.dry_run = dry_run
         self.watched_threshold = watched_threshold
+        self.history_types = ("episode", "movie") if mark_movies else ("episode",)
+        self.video_types = (Episode, Movie) if mark_movies else (Episode,)
         try:
             self.tz = ZoneInfo(tz)
         except ZoneInfoNotFoundError:
@@ -91,7 +95,7 @@ class CatchUp:
         processed = queued = skipped = failed = 0
 
         for h in history:
-            if getattr(h, "type", None) != "episode":
+            if getattr(h, "type", None) not in self.history_types:
                 continue
             try:
                 account_id = int(getattr(h, "accountID", None))
@@ -129,7 +133,7 @@ class CatchUp:
                 )
                 failed += 1
                 continue
-            if not isinstance(item, Episode):
+            if not isinstance(item, self.video_types):
                 continue
 
             # Plex logs a history entry as soon as playback starts, so an episode
@@ -140,16 +144,10 @@ class CatchUp:
             view_count = getattr(item, "viewCount", 0) or 0
             progress = (view_offset / duration) if duration else 0.0
             if not (view_count > 0 or progress >= self.watched_threshold):
-                log.debug(
-                    "Catch-up: skipping %s S%02dE%02d, only %.0f%% watched",
-                    item.grandparentTitle, item.seasonNumber or 0, item.index or 0, progress * 100,
-                )
+                log.debug("Catch-up: skipping %s, only %.0f%% watched", label(item), progress * 100)
                 skipped += 1
                 continue
-            log.info(
-                "Catch-up: %s S%02dE%02d (%s)",
-                item.grandparentTitle, item.seasonNumber or 0, item.index or 0, item.title,
-            )
+            log.info("Catch-up: %s", label(item))
             if self.on_watched(item, username):
                 processed += 1
             else:
